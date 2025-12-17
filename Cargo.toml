@@ -15,6 +15,7 @@ rfd = "0.14"
 # JPEG Processing
 image = "0.25"
 mozjpeg = "0.10"
+kamadak-exif = "0.5"
 
 # Parallel processing
 rayon = "1.8"

@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
 use crate::utils::file_dialog;
-use image::{codecs::jpeg::JpegEncoder, ImageEncoder, DynamicImage};
+use image::{codecs::jpeg::JpegEncoder, ImageEncoder, DynamicImage, ImageReader};
 use rayon::prelude::*;
 
 #[derive(Default, Clone)]
@@ -38,6 +38,91 @@ impl JpegCompressor {
         Self {
             quality: quality.clamp(1, 100)
         }
+    }
+
+    // Read EXIF orientation from file manually
+    fn read_exif_orientation(&self, input_path: &PathBuf) -> Result<u16, Box<dyn std::error::Error>> {
+        let file = std::fs::File::open(input_path)?;
+        let mut bufreader = std::io::BufReader::new(file);
+
+        let exif_data = exif::Reader::new()
+            .read_from_container(&mut bufreader)?;
+
+        // Look for orientation tag (0x0112)
+        if let Some(orientation_field) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY) {
+            if let Some(value) = orientation_field.value.get_uint(0) {
+                println!("Found EXIF orientation: {} for file {}",
+                        value, input_path.file_name().unwrap().to_string_lossy());
+                return Ok(value as u16);
+            }
+        }
+
+        println!("No EXIF orientation found, using default (1) for file {}",
+                input_path.file_name().unwrap().to_string_lossy());
+        Ok(1) // Default orientation if not found
+    }
+
+    // Apply EXIF orientation transformation to image
+    fn apply_exif_orientation(&self, img: &DynamicImage, orientation: u16) -> DynamicImage {
+        match orientation {
+            1 => {
+                println!("No transformation needed (orientation 1)");
+                img.clone()
+            },
+            2 => {
+                println!("Applying horizontal flip (orientation 2)");
+                img.clone().fliph()
+            },
+            3 => {
+                println!("Applying 180° rotation (orientation 3)");
+                img.clone().rotate180()
+            },
+            4 => {
+                println!("Applying vertical flip (orientation 4)");
+                img.clone().flipv()
+            },
+            5 => {
+                println!("Applying 90° rotation + vertical flip (orientation 5)");
+                img.clone().rotate90().flipv()
+            },
+            6 => {
+                println!("Applying 90° clockwise rotation (orientation 6)");
+                img.clone().rotate90()
+            },
+            7 => {
+                println!("Applying 90° clockwise rotation + vertical flip (orientation 7)");
+                img.clone().rotate90().flipv()
+            },
+            8 => {
+                println!("Applying 90° counter-clockwise rotation (orientation 8)");
+                img.clone().rotate270()
+            },
+            _ => {
+                println!("Unknown orientation {}, using original", orientation);
+                img.clone()
+            }
+        }
+    }
+
+    // Load image and apply EXIF orientation manually
+    fn load_image_with_orientation(&self, input_path: &PathBuf) -> Result<DynamicImage, Box<dyn std::error::Error>> {
+        // Read EXIF orientation first
+        let orientation = self.read_exif_orientation(input_path)?;
+
+        // Load the image normally (without automatic EXIF processing)
+        let img = ImageReader::open(input_path)?
+            .decode()?;
+
+        println!("Original image size: {}x{}", img.width(), img.height());
+
+        // Apply orientation transformation manually
+        let oriented_img = self.apply_exif_orientation(&img, orientation);
+
+        println!("Final image size after orientation: {}x{}", oriented_img.width(), oriented_img.height());
+        println!("Final image for file {}",
+                input_path.file_name().unwrap().to_string_lossy());
+
+        Ok(oriented_img)
     }
 
     // Solution 6: Fast detection of already optimized files
@@ -180,8 +265,8 @@ impl JpegCompressor {
             return Ok(std::fs::read(input_path)?);
         }
 
-        // Read the original image
-        let img = image::open(input_path)?;
+        // Load image with automatic EXIF orientation handling
+        let img = self.load_image_with_orientation(input_path)?;
         let original_data = std::fs::read(input_path)?;
 
         // Solution 3: Determine optimal quality based on image complexity
