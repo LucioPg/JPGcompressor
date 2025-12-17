@@ -307,8 +307,10 @@ impl CompressorApp {
                             let path = entry.path();
                             if path.is_file() {
                                 if let Some(ext) = path.extension() {
-                                    if ext == "jpg" || ext == "jpeg" {
-                                        paths.push(path);
+                                    if let Some(ext_str) = ext.to_str() {
+                                        if ext_str.eq_ignore_ascii_case("jpg") || ext_str.eq_ignore_ascii_case("jpeg") {
+                                            paths.push(path);
+                                        }
                                     }
                                 }
                             }
@@ -328,8 +330,10 @@ impl CompressorApp {
                 if let Some(path) = file.path {
                     if path.is_file() {
                         if let Some(ext) = path.extension() {
-                            if ext == "jpg" || ext == "jpeg" {
-                                self.add_files(vec![path]);
+                            if let Some(ext_str) = ext.to_str() {
+                                if ext_str.eq_ignore_ascii_case("jpg") || ext_str.eq_ignore_ascii_case("jpeg") {
+                                    self.add_files(vec![path]);
+                                }
                             }
                         }
                     }
