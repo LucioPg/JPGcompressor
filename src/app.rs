@@ -1,8 +1,12 @@
 use eframe::egui::{self, Color32, Stroke};
 use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use crate::utils::file_dialog;
 use image::{codecs::jpeg::JpegEncoder, ImageEncoder};
+use rayon::prelude::*;
 
+#[derive(Clone)]
 pub struct JpegCompressor {
     quality: u8,
 }
@@ -50,6 +54,16 @@ pub struct CompressorApp {
     processing: bool,
     progress: f32,
     compressor: JpegCompressor,
+    receiver: Option<mpsc::Receiver<ProcessingMessage>>,
+    total_files: usize,
+    processed_files: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProcessingMessage {
+    Started(usize),
+    Progress(usize, Result<u64, String>),
+    Finished,
 }
 
 pub struct FileInfo {
@@ -80,6 +94,9 @@ impl CompressorApp {
             processing: false,
             progress: 0.0,
             compressor: JpegCompressor::new(),
+            receiver: None,
+            total_files: 0,
+            processed_files: 0,
         }
     }
 
@@ -103,6 +120,8 @@ impl CompressorApp {
 
         self.processing = true;
         self.progress = 0.0;
+        self.processed_files = 0;
+        self.total_files = self.files.len();
 
         // Reset all file statuses
         for file in &mut self.files {
@@ -110,30 +129,75 @@ impl CompressorApp {
             file.compressed_size = None;
         }
 
-        // Process each file
-        let total_files = self.files.len();
-        for (index, file) in &mut self.files.iter_mut().enumerate() {
-            match process_single_file(&file.path, &self.compressor) {
-                Ok(compressed_size) => {
-                    file.compressed_size = Some(compressed_size);
-                    file.status = FileStatus::Completed;
-                }
-                Err(e) => {
-                    file.status = FileStatus::Error(e.to_string());
-                }
-            }
-            self.progress = (index + 1) as f32 / total_files as f32;
+        // Create channel for thread communication
+        let (sender, receiver) = mpsc::channel::<ProcessingMessage>();
+        self.receiver = Some(receiver);
+
+        // Send initial message with total files
+        sender.send(ProcessingMessage::Started(self.files.len())).ok();
+
+        // Clone data for threads
+        let compressor = Arc::new(self.compressor.clone());
+        let files: Vec<(PathBuf, usize)> = self.files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.path.clone(), i))
+            .collect();
+
+        // Handle single file case - spawn single dedicated thread
+        if self.files.len() == 1 {
+            let (path, index) = files[0].clone();
+            thread::spawn(move || {
+                let result = process_single_file_threaded(&path, &compressor);
+                sender.send(ProcessingMessage::Progress(index, result)).ok();
+                sender.send(ProcessingMessage::Finished).ok();
+            });
+            return;
         }
 
-        self.processing = false;
+        // Handle multiple files case - spawn thread pool based on CPU cores
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(self.files.len())
+            .max(1);
+
+        // Spawn processing thread that will manage worker threads
+        thread::spawn(move || {
+            // Use rayon for parallel processing with optimal thread pool
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .unwrap();
+
+            pool.install(|| {
+                files.into_par_iter().for_each(|(path, index)| {
+                    let result = process_single_file_threaded(&path, &compressor);
+                    sender.send(ProcessingMessage::Progress(index, result)).ok();
+                });
+            });
+
+            // Send finished message
+            sender.send(ProcessingMessage::Finished).ok();
+        });
     }
 }
 
-fn process_single_file(
+fn process_single_file_threaded(
+    input_path: &PathBuf,
+    compressor: &Arc<JpegCompressor>
+) -> Result<u64, String> {
+    match process_single_file_internal(input_path, compressor) {
+        Ok(size) => Ok(size),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn process_single_file_internal(
     input_path: &PathBuf,
     compressor: &JpegCompressor
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    // Create output filename with _compressed suffix
+    // Create an output filename with _compressed suffix
     let mut compressed_path = input_path.clone();
     let file_stem = input_path.file_stem()
         .and_then(|s| s.to_str())
@@ -158,8 +222,44 @@ fn process_single_file(
     Ok(compressed_size)
 }
 
+
 impl eframe::App for CompressorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Check for messages from processing threads
+        let mut should_finish = false;
+        if let Some(receiver) = &self.receiver {
+            while let Ok(message) = receiver.try_recv() {
+                match message {
+                    ProcessingMessage::Started(total) => {
+                        self.total_files = total;
+                    }
+                    ProcessingMessage::Progress(index, result) => {
+                        if let Some(file) = self.files.get_mut(index) {
+                            match result {
+                                Ok(compressed_size) => {
+                                    file.compressed_size = Some(compressed_size);
+                                    file.status = FileStatus::Completed;
+                                }
+                                Err(error) => {
+                                    file.status = FileStatus::Error(error);
+                                }
+                            }
+                        }
+                        self.processed_files += 1;
+                        self.progress = self.processed_files as f32 / self.total_files as f32;
+                    }
+                    ProcessingMessage::Finished => {
+                        should_finish = true;
+                    }
+                }
+            }
+        }
+
+        if should_finish {
+            self.processing = false;
+            self.receiver = None;
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("🖼️ JPEG Compressor");
             ui.add_space(20.0);
@@ -182,6 +282,11 @@ impl eframe::App for CompressorApp {
             // Progress and controls
             self.show_progress_area(ui);
         });
+
+        // Request repaint if processing to update progress
+        if self.processing {
+            ctx.request_repaint();
+        }
     }
 }
 
