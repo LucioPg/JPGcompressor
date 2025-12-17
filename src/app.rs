@@ -15,6 +15,8 @@ pub struct CompressionReport {
     pub compressed_total_size: u64,
     pub average_compression_rate: f32,
     pub processing_time: std::time::Duration,
+    pub successfully_compressed: usize,
+    pub skipped_files: Vec<(String, String)>, // (filename, reason)
 }
 
 #[derive(Clone)]
@@ -45,21 +47,27 @@ impl JpegCompressor {
         let file = std::fs::File::open(input_path)?;
         let mut bufreader = std::io::BufReader::new(file);
 
-        let exif_data = exif::Reader::new()
-            .read_from_container(&mut bufreader)?;
-
-        // Look for orientation tag (0x0112)
-        if let Some(orientation_field) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY) {
-            if let Some(value) = orientation_field.value.get_uint(0) {
-                println!("Found EXIF orientation: {} for file {}",
-                        value, input_path.file_name().unwrap().to_string_lossy());
-                return Ok(value as u16);
+        // Try to read EXIF data, but handle gracefully if not present
+        match exif::Reader::new().read_from_container(&mut bufreader) {
+            Ok(exif_data) => {
+                // Look for orientation tag (0x0112)
+                if let Some(orientation_field) = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY) {
+                    if let Some(value) = orientation_field.value.get_uint(0) {
+                        println!("Found EXIF orientation: {} for file {}",
+                                value, input_path.file_name().unwrap().to_string_lossy());
+                        return Ok(value as u16);
+                    }
+                }
+                println!("No EXIF orientation found in metadata, using default (1) for file {}",
+                        input_path.file_name().unwrap().to_string_lossy());
+            },
+            Err(e) => {
+                println!("No EXIF metadata found ({}), using default orientation (1) for file {}",
+                        e, input_path.file_name().unwrap().to_string_lossy());
             }
         }
 
-        println!("No EXIF orientation found, using default (1) for file {}",
-                input_path.file_name().unwrap().to_string_lossy());
-        Ok(1) // Default orientation if not found
+        Ok(1) // Default orientation if not found or no EXIF data
     }
 
     // Apply EXIF orientation transformation to image
@@ -257,12 +265,14 @@ impl JpegCompressor {
         Ok(compressed_data)
     }
 
-    pub fn compress_file(&self, input_path: &PathBuf) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    pub fn compress_file(&self, input_path: &PathBuf) -> Result<(Vec<u8>, Option<String>), Box<dyn std::error::Error>> {
         // Solution 6: Check if file is already optimized
         if self.is_already_optimized(input_path)? {
-            println!("File {} is already optimized, skipping compression",
-                    input_path.file_name().unwrap().to_string_lossy());
-            return Ok(std::fs::read(input_path)?);
+            let reason = "File already optimized - no compression needed".to_string();
+            println!("File {} is already optimized, skipping compression: {}",
+                    input_path.file_name().unwrap().to_string_lossy(), reason);
+            let original_data = std::fs::read(input_path)?;
+            return Ok((original_data, Some(reason)));
         }
 
         // Load image with automatic EXIF orientation handling
@@ -279,16 +289,18 @@ impl JpegCompressor {
 
         // Compare sizes - if compression doesn't help, use original
         if compressed_data.len() >= original_data.len() {
-            println!("Compression not beneficial ({} -> {} bytes), using original",
-                    original_data.len(), compressed_data.len());
-            return Ok(original_data);
+            let reason = format!("Compression not beneficial - original size: {} bytes, compressed: {} bytes",
+                               original_data.len(), compressed_data.len());
+            println!("Compression not beneficial ({} -> {} bytes), using original: {}",
+                    original_data.len(), compressed_data.len(), reason);
+            return Ok((original_data, Some(reason)));
         }
 
         let reduction = (1.0 - compressed_data.len() as f64 / original_data.len() as f64) * 100.0;
         println!("Successfully compressed: {} bytes -> {} bytes ({:.1}% reduction) with quality {}",
                 original_data.len(), compressed_data.len(), reduction, optimal_quality);
 
-        Ok(compressed_data)
+        Ok((compressed_data, None)) // None means it was successfully compressed
     }
 }
 
@@ -308,6 +320,7 @@ pub struct CompressorApp {
 pub enum ProcessingMessage {
     Started(usize),
     Progress(usize, Result<u64, String>),
+    Skipped(usize, String), // (index, reason)
     Finished,
 }
 
@@ -324,6 +337,7 @@ pub enum FileStatus {
     Processing,
     Completed,
     Error(String),
+    Skipped(String), // (reason)
 }
 
 impl Default for CompressorApp {
@@ -396,8 +410,21 @@ impl CompressorApp {
         if self.files.len() == 1 {
             let (path, index) = files[0].clone();
             thread::spawn(move || {
-                let result = process_single_file_threaded(&path, &compressor);
-                sender.send(ProcessingMessage::Progress(index, result)).ok();
+                let result = process_single_file_internal(&path, &compressor);
+                match result {
+                    Ok((size, Some(reason))) => {
+                        // File was skipped
+                        sender.send(ProcessingMessage::Skipped(index, reason)).ok();
+                    },
+                    Ok((size, None)) => {
+                        // File was successfully compressed
+                        sender.send(ProcessingMessage::Progress(index, Ok(size))).ok();
+                    },
+                    Err(e) => {
+                        // File processing failed
+                        sender.send(ProcessingMessage::Progress(index, Err(e.to_string()))).ok();
+                    }
+                }
                 sender.send(ProcessingMessage::Finished).ok();
             });
             return;
@@ -420,8 +447,21 @@ impl CompressorApp {
 
             pool.install(|| {
                 files.into_par_iter().for_each(|(path, index)| {
-                    let result = process_single_file_threaded(&path, &compressor);
-                    sender.send(ProcessingMessage::Progress(index, result)).ok();
+                    let result = process_single_file_internal(&path, &compressor);
+                    match result {
+                        Ok((size, Some(reason))) => {
+                            // File was skipped
+                            sender.send(ProcessingMessage::Skipped(index, reason)).ok();
+                        },
+                        Ok((size, None)) => {
+                            // File was successfully compressed
+                            sender.send(ProcessingMessage::Progress(index, Ok(size))).ok();
+                        },
+                        Err(e) => {
+                            // File processing failed
+                            sender.send(ProcessingMessage::Progress(index, Err(e.to_string()))).ok();
+                        }
+                    }
                 });
             });
 
@@ -439,19 +479,65 @@ impl CompressorApp {
         let mut compressed_total_size = 0u64;
         let mut successfully_compressed_files = 0usize;
         let mut total_compression_rate = 0.0f32;
+        let mut skipped_files = Vec::new();
 
         for file in &self.files {
             original_total_size += file.original_size;
 
-            if let Some(compressed_size) = file.compressed_size {
-                compressed_total_size += compressed_size;
-                successfully_compressed_files += 1;
-
-                let compression_rate = (1.0 - compressed_size as f32 / file.original_size as f32) * 100.0;
-                total_compression_rate += compression_rate;
-            } else {
-                // For files that weren't compressed, count their original size
-                compressed_total_size += file.original_size;
+            // Check file status and handle all cases
+            match &file.status {
+                FileStatus::Completed => {
+                    if let Some(compressed_size) = file.compressed_size {
+                        compressed_total_size += compressed_size;
+                        successfully_compressed_files += 1;
+                        let compression_rate = (1.0 - compressed_size as f32 / file.original_size as f32) * 100.0;
+                        total_compression_rate += compression_rate;
+                    } else {
+                        // Completed but no compressed_size - treat as skipped
+                        compressed_total_size += file.original_size;
+                        let filename = file.path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        skipped_files.push((filename, "Completed but no compression data available".to_string()));
+                    }
+                },
+                FileStatus::Skipped(reason) => {
+                    compressed_total_size += file.original_size;
+                    let filename = file.path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    skipped_files.push((filename, reason.clone()));
+                },
+                FileStatus::Error(reason) => {
+                    compressed_total_size += file.original_size;
+                    let filename = file.path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    skipped_files.push((filename, format!("Error: {}", reason)));
+                },
+                FileStatus::Processing => {
+                    // File still in Processing state - treat as skipped with warning
+                    compressed_total_size += file.original_size;
+                    let filename = file.path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    println!("WARNING: File {} is still in Processing state after completion", filename);
+                    skipped_files.push((filename, "File was not processed - possibly due to threading issue".to_string()));
+                },
+                FileStatus::Pending => {
+                    // File still in Pending state - treat as skipped with warning
+                    compressed_total_size += file.original_size;
+                    let filename = file.path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    println!("WARNING: File {} is still in Pending state after completion", filename);
+                    skipped_files.push((filename, "File was never processed - stuck in Pending state".to_string()));
+                }
             }
         }
 
@@ -474,6 +560,8 @@ impl CompressorApp {
             compressed_total_size,
             average_compression_rate,
             processing_time,
+            successfully_compressed: successfully_compressed_files,
+            skipped_files,
         };
     }
 
@@ -506,6 +594,16 @@ impl CompressorApp {
                             ui.horizontal(|ui| {
                                 ui.label("📁 Total files processed:");
                                 ui.label(format!("{}", report.total_files));
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("✅ Successfully compressed:");
+                                ui.label(format!("{}", report.successfully_compressed));
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("⏭️ Skipped:");
+                                ui.label(format!("{}", report.skipped_files.len()));
                             });
 
                             ui.separator();
@@ -547,6 +645,25 @@ impl CompressorApp {
                         });
                     });
 
+                    // Skipped files details
+                    if !report.skipped_files.is_empty() {
+                        ui.add_space(15.0);
+                        ui.heading("⏭️ Skipped Files:");
+
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for (filename, reason) in &report.skipped_files {
+                                    ui.group(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(egui::RichText::new(filename).strong());
+                                            ui.label(format!("📝 {}", reason));
+                                        });
+                                    });
+                                }
+                            });
+                    }
+
                     ui.add_space(20.0);
 
                     if ui.button("Ok").clicked() {
@@ -567,7 +684,7 @@ fn process_single_file_threaded(
     compressor: &Arc<JpegCompressor>
 ) -> Result<u64, String> {
     match process_single_file_internal(input_path, compressor) {
-        Ok(size) => Ok(size),
+        Ok((size, _reason)) => Ok(size),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -575,7 +692,18 @@ fn process_single_file_threaded(
 fn process_single_file_internal(
     input_path: &PathBuf,
     compressor: &JpegCompressor
-) -> Result<u64, Box<dyn std::error::Error>> {
+) -> Result<(u64, Option<String>), Box<dyn std::error::Error>> {
+    // Compress the file using mozjpeg
+    let (compressed_data, reason) = compressor.compress_file(input_path)?;
+
+    // If file was skipped, return without writing to compressed folder
+    if let Some(skip_reason) = &reason {
+        println!("Skipped writing file: {} - {}",
+                input_path.file_name().unwrap().to_string_lossy(),
+                skip_reason);
+        return Ok((input_path.metadata()?.len(), Some(skip_reason.clone())));
+    }
+
     // Create compressed folder in the same directory as the input file
     let parent_dir = input_path.parent()
         .ok_or("Cannot determine parent directory")?;
@@ -591,10 +719,7 @@ fn process_single_file_internal(
     // Create output path in compressed folder with same filename
     let compressed_path = compressed_dir.join(original_filename);
 
-    // Compress the file using mozjpeg
-    let compressed_data = compressor.compress_file(input_path)?;
-
-    // Write the compressed file
+    // Write the compressed file only if it was actually compressed
     std::fs::write(&compressed_path, compressed_data)?;
 
     // Get the size of the compressed file
@@ -602,7 +727,7 @@ fn process_single_file_internal(
 
     println!("Compressed: {:?} -> {:?} ({} bytes)", input_path, compressed_path, compressed_size);
 
-    Ok(compressed_size)
+    Ok((compressed_size, None)) // None means successfully compressed and written
 }
 
 
@@ -627,6 +752,15 @@ impl eframe::App for CompressorApp {
                                     file.status = FileStatus::Error(error);
                                 }
                             }
+                        }
+                        self.processed_files += 1;
+                        self.progress = self.processed_files as f32 / self.total_files as f32;
+                    },
+                    ProcessingMessage::Skipped(index, reason) => {
+                        if let Some(file) = self.files.get_mut(index) {
+                            file.status = FileStatus::Skipped(reason.clone());
+                            // Set compressed_size to original size for skipped files (but not written to disk)
+                            file.compressed_size = Some(file.original_size);
                         }
                         self.processed_files += 1;
                         self.progress = self.processed_files as f32 / self.total_files as f32;
@@ -775,6 +909,15 @@ impl CompressorApp {
                         self.show_file_item(file, index, ui);
                     }
                 });
+
+            // File count at the bottom
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!("📁 {} file{} ready to compress",
+                    self.files.len(),
+                    if self.files.len() == 1 { "" } else { "s" }));
+            });
         });
     }
 
@@ -786,6 +929,7 @@ impl CompressorApp {
                 FileStatus::Processing => "⚙️",
                 FileStatus::Completed => "✅",
                 FileStatus::Error(_) => "❌",
+                FileStatus::Skipped(_) => "⏭️",
             };
             ui.label(status_icon);
 
