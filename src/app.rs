@@ -20,9 +20,7 @@ pub struct CompressionReport {
 }
 
 #[derive(Clone)]
-pub struct JpegCompressor {
-    quality: u8,
-}
+pub struct JpegCompressor;
 
 #[derive(Debug, Clone, Copy)]
 enum ImageComplexity {
@@ -33,13 +31,7 @@ enum ImageComplexity {
 
 impl JpegCompressor {
     pub fn new() -> Self {
-        Self { quality: 85 }
-    }
-
-    pub fn with_quality(quality: u8) -> Self {
-        Self {
-            quality: quality.clamp(1, 100)
-        }
+        Self
     }
 
     // Read EXIF orientation from file manually
@@ -147,8 +139,7 @@ impl JpegCompressor {
         let mut has_progressive = false;
         let mut has_optimized_huffman = false;
         let mut metadata_count = 0;
-        let mut has_adobe_marker = false;
-
+        
         let mut i = 0;
         while i < scan_limit - 1 {
             if data[i] == 0xFF {
@@ -157,7 +148,6 @@ impl JpegCompressor {
                 match marker {
                     0xC2 => has_progressive = true,
                     0xC4 => has_optimized_huffman = true,
-                    0xEE => has_adobe_marker = true,
                     0xDA => break, // Start of scan - we're done
                     0xE0..=0xEF => metadata_count += 1,
                     0xFE => metadata_count += 1,
@@ -412,7 +402,7 @@ impl CompressorApp {
             thread::spawn(move || {
                 let result = process_single_file_internal(&path, &compressor);
                 match result {
-                    Ok((size, Some(reason))) => {
+                    Ok((_size, Some(reason))) => {
                         // File was skipped
                         sender.send(ProcessingMessage::Skipped(index, reason)).ok();
                     },
@@ -449,7 +439,7 @@ impl CompressorApp {
                 files.into_par_iter().for_each(|(path, index)| {
                     let result = process_single_file_internal(&path, &compressor);
                     match result {
-                        Ok((size, Some(reason))) => {
+                        Ok((_size, Some(reason))) => {
                             // File was skipped
                             sender.send(ProcessingMessage::Skipped(index, reason)).ok();
                         },
@@ -679,15 +669,6 @@ impl CompressorApp {
     }
 }
 
-fn process_single_file_threaded(
-    input_path: &PathBuf,
-    compressor: &Arc<JpegCompressor>
-) -> Result<u64, String> {
-    match process_single_file_internal(input_path, compressor) {
-        Ok((size, _reason)) => Ok(size),
-        Err(e) => Err(e.to_string()),
-    }
-}
 
 fn process_single_file_internal(
     input_path: &PathBuf,
@@ -970,15 +951,18 @@ impl CompressorApp {
             });
         } else {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.files.is_empty(), |ui| {
-                    if ui.button("🚀 Process All").clicked() {
-                        self.start_processing();
-                    }
-                });
+                // Clear All button on the left
+                if ui.add_sized([120.0, 30.0], egui::Button::new("🗑️ Clear All")).clicked() {
+                    self.files.clear();
+                }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("🗑️ Clear All").clicked() {
-                        self.files.clear();
+                // Space between buttons
+                ui.add_space(10.0);
+
+                // Process All button on the right (only enabled if files exist)
+                ui.add_enabled_ui(!self.files.is_empty(), |ui| {
+                    if ui.add_sized([120.0, 30.0], egui::Button::new("🚀 Process All")).clicked() {
+                        self.start_processing();
                     }
                 });
             });
