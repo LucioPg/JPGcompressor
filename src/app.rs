@@ -304,6 +304,7 @@ pub struct CompressorApp {
     processed_files: usize,
     compression_report: CompressionReport,
     processing_start_time: Option<Instant>,
+    show_about: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +349,7 @@ impl CompressorApp {
             processed_files: 0,
             compression_report: CompressionReport::default(),
             processing_start_time: None,
+            show_about: false,
         }
     }
 
@@ -667,6 +669,73 @@ impl CompressorApp {
             self.compression_report.show = false;
         }
     }
+
+    fn show_about_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+
+        let mut modal_open = true;
+        egui::Window::new("ℹ️ About")
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(450.0, 280.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut modal_open)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(15.0);
+
+                    ui.heading("🖼️ JPEG Compressor");
+                    ui.add_space(10.0);
+
+                    ui.label("Optimize JPEG images without quality loss");
+                    ui.add_space(20.0);
+
+                    ui.group(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("👤 Developer:");
+                                ui.label("LucioPg");
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("📧 Email:");
+                                ui.hyperlink_to("ldcproductions@proton.me", "mailto:ldcproductions@proton.me");
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("🔗 GitHub:");
+                                ui.hyperlink_to("https://github.com/LucioPg/JPGcompressor", "github.com/LucioPg/JPGcompressor");
+                            });
+
+                            ui.separator();
+
+                            ui.horizontal(|ui| {
+                                ui.label("📦 Version:");
+                                ui.label("0.1.0");
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("📄 License:");
+                                ui.label("MIT");
+                            });
+                        });
+                    });
+
+                    ui.add_space(20.0);
+
+                    if ui.button("Close").clicked() {
+                        self.show_about = false;
+                    }
+                });
+            });
+
+        // Close modal if requested
+        if !modal_open {
+            self.show_about = false;
+        }
+    }
 }
 
 
@@ -762,6 +831,9 @@ impl eframe::App for CompressorApp {
 
         // Show compression report modal if needed
         self.show_compression_report_modal(ctx);
+
+        // Show about modal if needed
+        self.show_about_modal(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("🖼️ JPEG Compressor");
@@ -959,12 +1031,20 @@ impl CompressorApp {
                 // Space between buttons
                 ui.add_space(10.0);
 
-                // Process All button on the right (only enabled if files exist)
+                // Process All button (only enabled if files exist)
                 ui.add_enabled_ui(!self.files.is_empty(), |ui| {
                     if ui.add_sized([120.0, 30.0], egui::Button::new("🚀 Process All")).clicked() {
                         self.start_processing();
                     }
                 });
+
+                // Space between buttons
+                ui.add_space(10.0);
+
+                // About button (always enabled)
+                if ui.add_sized([120.0, 30.0], egui::Button::new("ℹ️ About")).clicked() {
+                    self.show_about = true;
+                }
             });
         }
     }

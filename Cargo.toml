@@ -2,27 +2,28 @@
 name = "JPGcompressor"
 version = "0.1.0"
 edition = "2021"
+authors = ["LucioPg <ldcproductions@proton.me>"]
+description = "JPEG Compressor - Optimize JPEG images without quality loss"
+repository = "https://github.com/LucioPg/JPGcompressor"
+license = "MIT"
 
 [dependencies]
 # GUI Framework
 eframe = "0.28"
 egui = "0.28"
-egui_extras = "0.28"
 
 # File dialogs
 rfd = "0.14"
 
 # JPEG Processing
 image = "0.25"
-mozjpeg = "0.10"
+# mozjpeg = "0.10" # faster but less stable
 kamadak-exif = "0.5"
 
 # Parallel processing
 rayon = "1.8"
 
-# Error handling
-anyhow = "1.0"
-thiserror = "1.0"
+# Windows resources
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
-# Utilities
-walkdir = "2.4"
