@@ -2,9 +2,20 @@ use eframe::egui::{self, Color32, Stroke};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Instant;
 use crate::utils::file_dialog;
 use image::{codecs::jpeg::JpegEncoder, ImageEncoder, DynamicImage};
 use rayon::prelude::*;
+
+#[derive(Default, Clone)]
+pub struct CompressionReport {
+    pub show: bool,
+    pub total_files: usize,
+    pub original_total_size: u64,
+    pub compressed_total_size: u64,
+    pub average_compression_rate: f32,
+    pub processing_time: std::time::Duration,
+}
 
 #[derive(Clone)]
 pub struct JpegCompressor {
@@ -204,6 +215,8 @@ pub struct CompressorApp {
     receiver: Option<mpsc::Receiver<ProcessingMessage>>,
     total_files: usize,
     processed_files: usize,
+    compression_report: CompressionReport,
+    processing_start_time: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +257,8 @@ impl CompressorApp {
             receiver: None,
             total_files: 0,
             processed_files: 0,
+            compression_report: CompressionReport::default(),
+            processing_start_time: None,
         }
     }
 
@@ -269,6 +284,7 @@ impl CompressorApp {
         self.progress = 0.0;
         self.processed_files = 0;
         self.total_files = self.files.len();
+        self.processing_start_time = Some(Instant::now());
 
         // Reset all file statuses
         for file in &mut self.files {
@@ -327,6 +343,137 @@ impl CompressorApp {
             // Send finished message
             sender.send(ProcessingMessage::Finished).ok();
         });
+    }
+
+    fn calculate_compression_report(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+
+        let mut original_total_size = 0u64;
+        let mut compressed_total_size = 0u64;
+        let mut successfully_compressed_files = 0usize;
+        let mut total_compression_rate = 0.0f32;
+
+        for file in &self.files {
+            original_total_size += file.original_size;
+
+            if let Some(compressed_size) = file.compressed_size {
+                compressed_total_size += compressed_size;
+                successfully_compressed_files += 1;
+
+                let compression_rate = (1.0 - compressed_size as f32 / file.original_size as f32) * 100.0;
+                total_compression_rate += compression_rate;
+            } else {
+                // For files that weren't compressed, count their original size
+                compressed_total_size += file.original_size;
+            }
+        }
+
+        let average_compression_rate = if successfully_compressed_files > 0 {
+            total_compression_rate / successfully_compressed_files as f32
+        } else {
+            0.0
+        };
+
+        let processing_time = if let Some(start_time) = self.processing_start_time {
+            start_time.elapsed()
+        } else {
+            std::time::Duration::from_secs(0)
+        };
+
+        self.compression_report = CompressionReport {
+            show: true,
+            total_files: self.files.len(),
+            original_total_size,
+            compressed_total_size,
+            average_compression_rate,
+            processing_time,
+        };
+    }
+
+    fn show_compression_report_modal(&mut self, ctx: &egui::Context) {
+        if !self.compression_report.show {
+            return;
+        }
+
+        // Clone the report data to avoid borrowing issues
+        let report = self.compression_report.clone();
+        let mut should_close = false;
+
+        let mut modal_open = true;
+        egui::Window::new("📊 Compression Report")
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(450.0, 300.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut modal_open)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(20.0);
+
+                    ui.heading("Compression Completed Successfully!");
+                    ui.add_space(20.0);
+
+                    // Statistics in a group
+                    ui.group(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("📁 Total files processed:");
+                                ui.label(format!("{}", report.total_files));
+                            });
+
+                            ui.separator();
+
+                            ui.horizontal(|ui| {
+                                ui.label("📊 Original total size:");
+                                ui.label(format!("{:.2} MB", report.original_total_size as f64 / 1024.0 / 1024.0));
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("📦 Compressed total size:");
+                                ui.label(format!("{:.2} MB", report.compressed_total_size as f64 / 1024.0 / 1024.0));
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("📉 Overall compression:");
+                                let overall_reduction = (1.0 - report.compressed_total_size as f64 / report.original_total_size as f64) * 100.0;
+                                ui.label(format!("{:.1}%", overall_reduction));
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("📈 Average compression rate:");
+                                ui.label(format!("{:.1}%", report.average_compression_rate));
+                            });
+
+                            ui.separator();
+
+                            ui.horizontal(|ui| {
+                                ui.label("⏱️ Processing time:");
+                                let seconds = report.processing_time.as_secs_f32();
+                                if seconds < 60.0 {
+                                    ui.label(format!("{:.1} seconds", seconds));
+                                } else {
+                                    let minutes = (seconds / 60.0) as u32;
+                                    let remaining_seconds = seconds % 60.0;
+                                    ui.label(format!("{}m {:.1}s", minutes, remaining_seconds));
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(20.0);
+
+                    if ui.button("Ok").clicked() {
+                        should_close = true;
+                    }
+                });
+            });
+
+        // Close modal if requested
+        if !modal_open || should_close {
+            self.compression_report.show = false;
+        }
     }
 }
 
@@ -409,7 +556,12 @@ impl eframe::App for CompressorApp {
         if should_finish {
             self.processing = false;
             self.receiver = None;
+            // Calculate and show compression report
+            self.calculate_compression_report();
         }
+
+        // Show compression report modal if needed
+        self.show_compression_report_modal(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("🖼️ JPEG Compressor");
