@@ -3,12 +3,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use crate::utils::file_dialog;
-use image::{codecs::jpeg::JpegEncoder, ImageEncoder};
+use image::{codecs::jpeg::JpegEncoder, ImageEncoder, DynamicImage};
 use rayon::prelude::*;
 
 #[derive(Clone)]
 pub struct JpegCompressor {
     quality: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ImageComplexity {
+    Low,
+    Medium,
+    High,
 }
 
 impl JpegCompressor {
@@ -22,20 +29,128 @@ impl JpegCompressor {
         }
     }
 
-    pub fn compress_file(&self, input_path: &PathBuf) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        // Read the original image using image crate
-        let img = image::open(input_path)?;
+    // Solution 6: Fast detection of already optimized files
+    fn is_already_optimized(&self, file_path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
+        let data = std::fs::read(file_path)?;
 
-        // Convert to RGB8 format for JPEG encoding
+        // Quick size check
+        if data.len() < 1024 {
+            return Ok(false);
+        }
+
+        // Quick scan for key markers - limit scan to first 8KB for speed
+        let scan_limit = data.len().min(8192);
+        let mut has_progressive = false;
+        let mut has_optimized_huffman = false;
+        let mut metadata_count = 0;
+        let mut has_adobe_marker = false;
+
+        let mut i = 0;
+        while i < scan_limit - 1 {
+            if data[i] == 0xFF {
+                let marker = data[i + 1];
+
+                match marker {
+                    0xC2 => has_progressive = true,
+                    0xC4 => has_optimized_huffman = true,
+                    0xEE => has_adobe_marker = true,
+                    0xDA => break, // Start of scan - we're done
+                    0xE0..=0xEF => metadata_count += 1,
+                    0xFE => metadata_count += 1,
+                    _ => {}
+                }
+
+                // Skip to next marker
+                if marker != 0x00 && marker != 0xD0 && marker != 0xD1 && marker != 0xD8 && marker != 0xD9 {
+                    if i + 3 < scan_limit {
+                        let length = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+                        i += length.min(1024); // Cap skip for safety
+                    } else {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        // Fast decision - skip most files, only flag clearly optimized ones
+        if has_progressive && has_optimized_huffman && metadata_count == 0 {
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    // Solution 3: Fast image complexity analysis
+    fn analyze_image_complexity(&self, img: &DynamicImage) -> ImageComplexity {
         let rgb_img = img.to_rgb8();
+        let (width, height) = (rgb_img.width(), rgb_img.height());
+        let pixels = rgb_img.as_raw();
 
-        // Create a buffer to hold compressed data
+        // Smart sampling based on image size - much more aggressive
+        let sample_size = 20; // Fixed sample grid size
+        let step_x = (width / sample_size).max(1);
+        let step_y = (height / sample_size).max(1);
+
+        let mut edge_count = 0;
+        let mut color_diff_sum = 0;
+        let mut samples = 0;
+
+        // Fast sampling: analyze grid of points instead of full scan
+        for y in 0..sample_size {
+            for x in 0..sample_size {
+                let pixel_x = (x * step_x).min(width - 2);
+                let pixel_y = (y * step_y).min(height - 2);
+
+                let idx = (pixel_y * width + pixel_x) as usize * 3;
+                let right_idx = (pixel_y * width + pixel_x + 1) as usize * 3;
+
+                if idx + 2 < pixels.len() && right_idx + 2 < pixels.len() {
+                    // Fast edge detection using only horizontal neighbor
+                    let r_diff = (pixels[idx] as i16 - pixels[right_idx] as i16).abs();
+                    let g_diff = (pixels[idx + 1] as i16 - pixels[right_idx + 1] as i16).abs();
+                    let b_diff = (pixels[idx + 2] as i16 - pixels[right_idx + 2] as i16).abs();
+
+                    let total_diff = r_diff + g_diff + b_diff;
+
+                    // Quick edge threshold
+                    if total_diff > 25 {
+                        edge_count += 1;
+                    }
+
+                    color_diff_sum += total_diff;
+                    samples += 1;
+                }
+            }
+        }
+
+        // Calculate metrics efficiently
+        let edge_density = edge_count as f64 / samples as f64;
+        let avg_color_diff = color_diff_sum as f64 / samples as f64;
+
+        // Fast decision based on simplified metrics
+        if edge_density > 0.15 || avg_color_diff > 40.0 {
+            ImageComplexity::High
+        } else if edge_density > 0.06 || avg_color_diff > 20.0 {
+            ImageComplexity::Medium
+        } else {
+            ImageComplexity::Low
+        }
+    }
+
+    fn determine_optimal_quality(&self, img: &DynamicImage) -> u8 {
+        match self.analyze_image_complexity(img) {
+            ImageComplexity::Low => 70,    // Simple images: more aggressive compression
+            ImageComplexity::Medium => 80,  // Medium complexity: balanced approach
+            ImageComplexity::High => 90,    // Complex images: preserve more detail
+        }
+    }
+
+    fn compress_with_quality(&self, img: &DynamicImage, quality: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let rgb_img = img.to_rgb8();
         let mut compressed_data = Vec::new();
+        let encoder = JpegEncoder::new_with_quality(&mut compressed_data, quality);
 
-        // Create a JPEG encoder with specified quality
-        let encoder = JpegEncoder::new_with_quality(&mut compressed_data, self.quality);
-
-        // Encode the image to JPEG format
         encoder.write_image(
             rgb_img.as_raw(),
             rgb_img.width(),
@@ -43,7 +158,39 @@ impl JpegCompressor {
             image::ExtendedColorType::Rgb8
         )?;
 
-        println!("Compressed JPEG with quality {}: {} bytes", self.quality, compressed_data.len());
+        Ok(compressed_data)
+    }
+
+    pub fn compress_file(&self, input_path: &PathBuf) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        // Solution 6: Check if file is already optimized
+        if self.is_already_optimized(input_path)? {
+            println!("File {} is already optimized, skipping compression",
+                    input_path.file_name().unwrap().to_string_lossy());
+            return Ok(std::fs::read(input_path)?);
+        }
+
+        // Read the original image
+        let img = image::open(input_path)?;
+        let original_data = std::fs::read(input_path)?;
+
+        // Solution 3: Determine optimal quality based on image complexity
+        let optimal_quality = self.determine_optimal_quality(&img);
+        println!("Determined optimal quality: {} for file {}",
+                optimal_quality, input_path.file_name().unwrap().to_string_lossy());
+
+        // Solution 2: Test compression in memory and compare sizes
+        let compressed_data = self.compress_with_quality(&img, optimal_quality)?;
+
+        // Compare sizes - if compression doesn't help, use original
+        if compressed_data.len() >= original_data.len() {
+            println!("Compression not beneficial ({} -> {} bytes), using original",
+                    original_data.len(), compressed_data.len());
+            return Ok(original_data);
+        }
+
+        let reduction = (1.0 - compressed_data.len() as f64 / original_data.len() as f64) * 100.0;
+        println!("Successfully compressed: {} bytes -> {} bytes ({:.1}% reduction) with quality {}",
+                original_data.len(), compressed_data.len(), reduction, optimal_quality);
 
         Ok(compressed_data)
     }
@@ -197,16 +344,20 @@ fn process_single_file_internal(
     input_path: &PathBuf,
     compressor: &JpegCompressor
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    // Create an output filename with _compressed suffix
-    let mut compressed_path = input_path.clone();
-    let file_stem = input_path.file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("image");
-    let extension = input_path.extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("jpg");
+    // Create compressed folder in the same directory as the input file
+    let parent_dir = input_path.parent()
+        .ok_or("Cannot determine parent directory")?;
+    let compressed_dir = parent_dir.join("compressed");
 
-    compressed_path.set_file_name(format!("{}_compressed.{}", file_stem, extension));
+    // Create the compressed directory if it doesn't exist
+    std::fs::create_dir_all(&compressed_dir)?;
+
+    // Get the original filename without path
+    let original_filename = input_path.file_name()
+        .ok_or("Cannot extract filename")?;
+
+    // Create output path in compressed folder with same filename
+    let compressed_path = compressed_dir.join(original_filename);
 
     // Compress the file using mozjpeg
     let compressed_data = compressor.compress_file(input_path)?;

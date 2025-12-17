@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "JPGcompressor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "image",
+ "mozjpeg",
+ "rayon",
+ "rfd",
+ "thiserror 1.0.69",
+ "walkdir",
+]
+
+[[package]]
 name = "ab_glyph"
 version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -927,22 +943,6 @@ checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "compressor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "egui_extras",
- "image",
- "mozjpeg",
- "rayon",
- "rfd",
- "thiserror 1.0.69",
- "walkdir",
 ]
 
 [[package]]
