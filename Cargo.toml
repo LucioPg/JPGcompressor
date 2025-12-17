@@ -1,0 +1,27 @@
+[package]
+name = "compressor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# GUI Framework
+eframe = "0.28"
+egui = "0.28"
+egui_extras = "0.28"
+
+# File dialogs
+rfd = "0.14"
+
+# JPEG Processing
+image = "0.25"
+mozjpeg = "0.10"
+
+# Parallel processing
+rayon = "1.8"
+
+# Error handling
+anyhow = "1.0"
+thiserror = "1.0"
+
+# Utilities
+walkdir = "2.4"
